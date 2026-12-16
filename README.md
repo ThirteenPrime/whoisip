@@ -1,47 +1,78 @@
 # whoisip
-whoisip for linux
 
+`whoisip.py` adds IP information to pasted trace output. It supports IPv4 and
+IPv6 addresses, runs on Linux and Windows, and does not run traceroute itself.
 
-Example Usage:
-```text
-whois.bat -m
-use -h option for help
-password required for webproxy server:10.97.216.133:8080
-username@password:
-Enter multiple lines of text. Type 'END' when finished.
+## Requirements
 
-STARTED QUERY AT 2026/01/20 13:49:53 UTC
-traceroute to 8.8.8.8 (8.8.8.8), 20 hops max, 60 byte packets
- 1  _gateway (45.128.222.1)  14.377 ms  14.421 ms
- 2  185.248.87.202 (185.248.87.202)  4.114 ms  4.244 ms
- 3  185.248.87.206 (185.248.87.206)  79.167 ms  79.214 ms
- 4  r1.c1e19.sg1.xtom.sg (185.248.87.254)  0.685 ms  0.682 ms
- 5  c1.c1e19.sg1.xtom.sg (185.248.87.255)  79.507 ms  79.500 ms
- 6  185.248.87.214 (185.248.87.214)  1.671 ms  1.795 ms
- 7  unknown.globalsecurelayer.com (223.165.7.181)  0.914 ms  1.032 ms
- 8  e46.sg-eqxsg3-cr3.globalsecurelayer.com (223.165.7.180)  1.046 ms  1.174 ms
- 9  po7.sg-eqxsg3-bb5.globalsecurelayer.com (206.148.27.38)  1.171 ms  1.301 ms
-10  72.14.203.22 (72.14.203.22)  1.166 ms  1.183 ms
-11  172.253.70.41 (172.253.70.41)  3.099 ms  3.178 ms
-12  72.14.232.107 (72.14.232.107)  1.569 ms  1.522 ms
-13  dns.google (8.8.8.8)  0.719 ms  0.718 ms
+- Python 3.8 or newer
+- Network access to `ip-api.com` for public-IP lookups
 
-**********output**********
+The program uses only the Python standard library. In multiline mode, public IP
+addresses are sent to ip-api.com; non-public addresses are only checked against
+the local database.
 
-STARTED QUERY AT 2026/01/20 13:49:53 UTC
-traceroute to 8.8.8.8 (8.8.8.8), 20 hops max, 60 byte packets -> as:AS15169 Google LLC,country:US,region:VA
- 1  _gateway (45.128.222.1)  14.377 ms  14.421 ms -> as:AS8888 xTom Pty Ltd,country:SG,region:03
- 2  185.248.87.202 (185.248.87.202)  4.114 ms  4.244 ms -> as:AS8888 xTom Pty Ltd,country:SG,region:03
- 3  185.248.87.206 (185.248.87.206)  79.167 ms  79.214 ms -> as:AS8888 xTom Pty Ltd,country:SG,region:03
- 4  r1.c1e19.sg1.xtom.sg (185.248.87.254)  0.685 ms  0.682 ms -> as:AS8888 xTom Pty Ltd,country:SG,region:03
- 5  c1.c1e19.sg1.xtom.sg (185.248.87.255)  79.507 ms  79.500 ms -> as:AS8888 xTom Pty Ltd,country:SG,region:03
- 6  185.248.87.214 (185.248.87.214)  1.671 ms  1.795 ms -> as:AS8888 xTom Pty Ltd,country:SG,region:03
- 7  unknown.globalsecurelayer.com (223.165.7.181)  0.914 ms  1.032 ms -> as:AS7578 Global Secure Layer,country:AU,region:QLD
- 8  e46.sg-eqxsg3-cr3.globalsecurelayer.com (223.165.7.180)  1.046 ms  1.174 ms -> as:AS7578 Global Secure Layer,country:AU,region:QLD
- 9  po7.sg-eqxsg3-bb5.globalsecurelayer.com (206.148.27.38)  1.171 ms  1.301 ms -> as:AS7578 Global Secure Layer,country:GB,region:ENG
-10  72.14.203.22 (72.14.203.22)  1.166 ms  1.183 ms -> as:AS15169 Google LLC,country:US,region:CA
-11  172.253.70.41 (172.253.70.41)  3.099 ms  3.178 ms -> as:AS15169 Google LLC,country:US,region:CA
-12  72.14.232.107 (72.14.232.107)  1.569 ms  1.522 ms -> as:AS15169 Google LLC,country:US,region:CA
-13  dns.google (8.8.8.8)  0.719 ms  0.718 ms -> as:AS15169 Google LLC,country:US,region:VA
-end
+## Look up one address
+
+```sh
+python whoisip.py 8.8.8.8
+python whoisip.py 2001:4860:4860::8888
+```
+
+Use `-f` to print all fields returned by ip-api.com:
+
+```sh
+python whoisip.py -f 8.8.8.8
+```
+
+## Enrich traceroute output
+
+Run a trace with your operating system's tool, then copy its output into
+whoisip. `whoisip.py` accepts any text lines containing IPv4 or IPv6 addresses
+and does not depend on traceroute's output format.
+
+On Linux:
+
+```sh
+traceroute -6 example.com
+python whoisip.py -m
+```
+
+On Windows:
+
+```powershell
+tracert -6 example.com
+python whoisip.py -m
+```
+
+Paste the trace output, then enter `END` on its own line. The program prints
+each original line once and appends details for each distinct address on it.
+Failed public lookups are counted in a warning on stderr.
+
+The platform launchers forward their arguments to `whoisip.py`:
+
+```sh
+./whoisip -m
+```
+
+```powershell
+.\whois.bat -m
+.\whois.ps1 -m
+```
+
+## Local network database
+
+`intdb` contains one `hostname,CIDR,interface` entry per line. Both IPv4 and
+IPv6 CIDRs are accepted. When an address matches overlapping entries, the
+most-specific CIDR is used; equal-prefix ties use the first matching row.
+Local matches retain the existing output convention where `country` contains
+the first three characters of the hostname.
+
+## Proxy
+
+Use `-p HOST:PORT` to route requests through an HTTP proxy. The program prompts
+for the proxy password:
+
+```sh
+python whoisip.py -p proxy.example.com:8080 8.8.8.8
 ```
