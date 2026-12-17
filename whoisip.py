@@ -1,5 +1,6 @@
 import argparse
 import base64
+import csv
 import http.client
 import ipaddress
 import json
@@ -7,7 +8,7 @@ import os
 import re
 import sys
 import urllib.parse
-from getpass import getpass
+from getpass import getpass, getuser
 from pathlib import Path
 
 
@@ -45,8 +46,16 @@ def main(argv=None):
     proxy_options = get_request_options(args.proxy)
 
     try:
+        dbfilepath = resolve_db_filepath(
+            args.dbfilepath,
+            args.dbfilepath_template,
+        )
         if args.multiline:
-            process_multiline(proxy_options)
+            process_multiline(
+                proxy_options,
+                dbfilepath,
+                args.ip_column_header,
+            )
         elif args.ip_address:
             process_ip(args.ip_address, args.fulldetail, proxy_options)
         else:
@@ -102,6 +111,29 @@ def build_parser():
         type=parse_proxy,
         metavar="HOST:PORT",
         help="Use a proxy in HOST:PORT format.",
+    )
+    db_path_options = parser.add_mutually_exclusive_group()
+    db_path_options.add_argument(
+        "--dbfilepath",
+        type=Path,
+        default=DEFAULT_DB_PATH,
+        help="Path to the local network database.",
+    )
+    db_path_options.add_argument(
+        "--dbfilepath-template",
+        metavar="PATH_TEMPLATE",
+        help=(
+            "Build the database path from a template containing "
+            "{username}, for example 'C:\\Users\\{username}\\intdb'."
+        ),
+    )
+    parser.add_argument(
+        "--ip-column-header",
+        metavar="HEADER",
+        help=(
+            "Read a header row and use this column as the CIDR field "
+            "(for example: ip_address)."
+        ),
     )
     return parser
 
@@ -228,9 +260,21 @@ def extract_ip_addresses(text):
     return addresses
 
 
-def findipadlist(findaddr="1.1.1.1", dbfilepath=DEFAULT_DB_PATH):
+def resolve_db_filepath(dbfilepath=DEFAULT_DB_PATH, dbfilepath_template=None):
+    if dbfilepath_template is None:
+        return Path(dbfilepath).expanduser()
+    return Path(dbfilepath_template.format(username=getuser())).expanduser()
+
+
+def findipadlist(
+    findaddr="1.1.1.1",
+    dbfilepath=DEFAULT_DB_PATH,
+    ip_column_header=None,
+):
     address = ipaddress.ip_address(findaddr.split("%", 1)[0])
     matching_networks = []
+    cidr_column = 1
+    header_pending = ip_column_header is not None
 
     with open(dbfilepath, "r", encoding="utf-8") as database:
         for line_number, raw_line in enumerate(database, start=1):
@@ -238,13 +282,31 @@ def findipadlist(findaddr="1.1.1.1", dbfilepath=DEFAULT_DB_PATH):
             if not line:
                 continue
 
-            parts = line.split(",", 2)
-            if len(parts) != 3:
+            try:
+                parts = next(csv.reader([line]))
+            except csv.Error as error:
+                raise ValueError(
+                    f"{dbfilepath}:{line_number}: invalid CSV row"
+                ) from error
+
+            if header_pending:
+                normalized_headers = [part.strip().casefold() for part in parts]
+                requested_header = ip_column_header.strip().casefold()
+                if requested_header not in normalized_headers:
+                    raise ValueError(
+                        f"{dbfilepath}:{line_number}: column header "
+                        f"'{ip_column_header}' not found"
+                    )
+                cidr_column = normalized_headers.index(requested_header)
+                header_pending = False
+                continue
+
+            if len(parts) <= cidr_column:
                 raise ValueError(
                     f"{dbfilepath}:{line_number}: expected "
-                    "hostname,CIDR,interface"
+                    f"a column at index {cidr_column}"
                 )
-            hostname, cidr, _ = parts
+            cidr = parts[cidr_column].strip()
             try:
                 network = ipaddress.ip_network(cidr, strict=False)
             except ValueError as error:
@@ -254,6 +316,11 @@ def findipadlist(findaddr="1.1.1.1", dbfilepath=DEFAULT_DB_PATH):
 
             if address.version == network.version and address in network:
                 matching_networks.append((network.prefixlen, line))
+
+    if header_pending:
+        raise ValueError(
+            f"{dbfilepath}: column header '{ip_column_header}' not found"
+        )
 
     if not matching_networks:
         return []
@@ -331,7 +398,11 @@ def _lookup_locations(ip_addresses, proxy_options):
     return locations, failures
 
 
-def process_multiline(proxy_options, dbfilepath=DEFAULT_DB_PATH):
+def process_multiline(
+    proxy_options,
+    dbfilepath=DEFAULT_DB_PATH,
+    ip_column_header=None,
+):
     input_text = get_multiline_input()
     lines = input_text.splitlines()
     addresses_by_line = [extract_ip_addresses(line) for line in lines]
@@ -342,7 +413,7 @@ def process_multiline(proxy_options, dbfilepath=DEFAULT_DB_PATH):
     ))
 
     local_matches = {
-        address: findipadlist(address, dbfilepath)
+        address: findipadlist(address, dbfilepath, ip_column_header)
         for address in all_addresses
     }
     public_addresses = [
