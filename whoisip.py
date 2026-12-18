@@ -308,6 +308,7 @@ def _load_network_records(
 ):
     records = []
     warnings = []
+    invalid_cidr_count = 0
     cidr_column = 1
     header_pending = ip_column_header is not None
     auto_header_pending = ip_column_header is None
@@ -349,7 +350,7 @@ def _load_network_records(
                     if not tolerate_invalid:
                         raise ValueError(message)
                     warnings.append(message)
-                    return [], None, warnings
+                    return [], None, warnings, invalid_cidr_count
                 header_pending = False
                 continue
 
@@ -383,7 +384,7 @@ def _load_network_records(
                 message = f"{dbfilepath}:{line_number}: invalid CIDR '{cidr}'"
                 if not tolerate_invalid:
                     raise ValueError(message) from error
-                warnings.append(message)
+                invalid_cidr_count += 1
                 continue
 
             records.append(
@@ -405,7 +406,7 @@ def _load_network_records(
                 f"{dbfilepath}: column header "
                 f"'{annotation_header}' not found"
             )
-        return [], None, warnings
+        return [], None, warnings, invalid_cidr_count
 
     annotation_field = None
     if annotation_header is not None:
@@ -427,7 +428,7 @@ def _load_network_records(
                 f"{dbfilepath}: column header '{annotation_header}' not found"
             )
 
-    return records, annotation_field, warnings
+    return records, annotation_field, warnings, invalid_cidr_count
 
 
 def _find_local_record(address, records):
@@ -451,7 +452,7 @@ def findipadlist(
     ip_column_header=None,
 ):
     address = ipaddress.ip_address(findaddr.split("%", 1)[0])
-    records, _, _ = _load_network_records(
+    records, _, _, _ = _load_network_records(
         dbfilepath,
         ip_column_header,
     )
@@ -541,7 +542,12 @@ def process_multiline(
 
     if all_addresses:
         try:
-            records, annotation_field, database_warnings = (
+            (
+                records,
+                annotation_field,
+                database_warnings,
+                invalid_cidr_count,
+            ) = (
                 _load_network_records(
                     dbfilepath,
                     ip_column_header,
@@ -555,8 +561,14 @@ def process_multiline(
             database_warnings = [
                 f"could not read local network database '{dbfilepath}': {error}"
             ]
+            invalid_cidr_count = 0
         for warning in database_warnings:
             print(f"Warning: {warning}", file=sys.stderr)
+        if invalid_cidr_count:
+            print(
+                f"Warning: skipped {invalid_cidr_count} rows with invalid CIDRs.",
+                file=sys.stderr,
+            )
     else:
         records = []
         annotation_field = None

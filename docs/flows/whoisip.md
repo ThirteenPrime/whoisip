@@ -34,7 +34,8 @@ process_multiline()
      |-- find IPAddress header, else use legacy column 2
      |-- --ip-column-header overrides CIDR header selection
      |-- missing explicit header -> warn; disable local matches
-     |-- malformed rows -> warn and skip
+     |-- malformed CSV/short rows -> warn per row and skip
+     |-- invalid CIDR rows -> count; emit one summary warning if nonzero
      |-- database read error -> warn; continue without local matches
      `-> resolve optional annotation header [warn if missing]
   -> _find_local_record() per address [in-memory; most-specific, first tie]

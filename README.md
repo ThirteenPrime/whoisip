@@ -83,13 +83,14 @@ header/value pair from the matching local record:
 python whoisip.py -m --dbfilepath networks.csv --annotation-header site
 ```
 
-The database is loaded once per multiline run. Malformed rows are skipped with
-a warning. If the database cannot be read or an explicitly selected CIDR
-header is missing, whoisip warns and continues public-IP lookups without local
-annotations. Missing annotation headers are also warned about; empty values
-are omitted. Duplicate selected headers use the first column with a warning.
-Metadata values containing annotation separators or quotes are quoted, with
-embedded quotes doubled.
+The database is loaded once per multiline run. Invalid CIDR rows are skipped
+and reported in one stderr warning with their total count. Malformed CSV and
+short rows continue to produce individual warnings. If the database cannot be
+read or an explicitly selected CIDR header is missing, whoisip warns and
+continues public-IP lookups without local annotations. Missing annotation
+headers are also warned about; empty values are omitted. Duplicate selected
+headers use the first column with a warning. Metadata values containing
+annotation separators or quotes are quoted, with embedded quotes doubled.
 
 ## Proxy
 

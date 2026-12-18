@@ -345,6 +345,7 @@ class ProcessMultilineTests(unittest.TestCase):
             database.write_text(
                 "Name,IPAddress,Site\n"
                 "broken,not-a-cidr,ignored\n"
+                "broken-again,still-not-a-cidr,ignored\n"
                 '"malformed,10.1.1.1/32,lab\n'
                 "router,10.0.0.0/8,lab\n",
                 encoding="utf-8",
@@ -382,9 +383,15 @@ class ProcessMultilineTests(unittest.TestCase):
             "[10.1.1.1] as:None,country:rou,host:router,Site:lab",
             stdout.getvalue(),
         )
-        self.assertIn("{}:2:".format(database), stderr.getvalue())
-        self.assertIn("invalid CIDR 'not-a-cidr'", stderr.getvalue())
-        self.assertIn("{}:3: invalid CSV row".format(database), stderr.getvalue())
+        self.assertEqual(
+            stderr.getvalue().count(
+                "Warning: skipped 2 rows with invalid CIDRs."
+            ),
+            1,
+        )
+        self.assertNotIn("invalid CIDR 'not-a-cidr'", stderr.getvalue())
+        self.assertNotIn("invalid CIDR 'still-not-a-cidr'", stderr.getvalue())
+        self.assertIn("{}:4: invalid CSV row".format(database), stderr.getvalue())
 
     def test_uses_ipaddress_header_and_appends_selected_metadata(self):
         input_text = "hop 1 10.1.1.1"
