@@ -10,6 +10,7 @@ import sys
 import urllib.parse
 from getpass import getpass, getuser
 from pathlib import Path
+from typing import NamedTuple, Union
 
 
 API_URL = "http://ip-api.com"
@@ -40,6 +41,13 @@ REQUEST_ERRORS = (
 )
 
 
+class _NetworkRecord(NamedTuple):
+    network: Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
+    raw_line: str
+    columns: tuple
+    line_number: int
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     print("use -h option for help")
@@ -55,6 +63,7 @@ def main(argv=None):
                 proxy_options,
                 dbfilepath,
                 args.ip_column_header,
+                args.annotation_header,
             )
         elif args.ip_address:
             process_ip(args.ip_address, args.fulldetail, proxy_options)
@@ -134,6 +143,11 @@ def build_parser():
             "Read a header row and use this column as the CIDR field "
             "(for example: ip_address)."
         ),
+    )
+    parser.add_argument(
+        "--annotation-header",
+        metavar="HEADER",
+        help="Add this local database column to multiline annotations.",
     )
     return parser
 
@@ -266,15 +280,39 @@ def resolve_db_filepath(dbfilepath=DEFAULT_DB_PATH, dbfilepath_template=None):
     return Path(dbfilepath_template.format(username=getuser())).expanduser()
 
 
-def findipadlist(
-    findaddr="1.1.1.1",
-    dbfilepath=DEFAULT_DB_PATH,
+def _find_header_column(headers, header, dbfilepath, line_number, warnings):
+    normalized_header = header.strip().casefold()
+    matching_columns = [
+        index
+        for index, value in enumerate(headers)
+        if value.strip().casefold() == normalized_header
+    ]
+    if not matching_columns:
+        return None
+    if len(matching_columns) > 1:
+        name = headers[matching_columns[0]].strip()
+        warning = (
+            f"{dbfilepath}:{line_number}: duplicate column header "
+            f"'{name}'; using first"
+        )
+        if warning not in warnings:
+            warnings.append(warning)
+    return matching_columns[0]
+
+
+def _load_network_records(
+    dbfilepath,
     ip_column_header=None,
+    annotation_header=None,
+    tolerate_invalid=False,
 ):
-    address = ipaddress.ip_address(findaddr.split("%", 1)[0])
-    matching_networks = []
+    records = []
+    warnings = []
     cidr_column = 1
     header_pending = ip_column_header is not None
+    auto_header_pending = ip_column_header is None
+    headers = None
+    header_line_number = None
 
     with open(dbfilepath, "r", encoding="utf-8") as database:
         for line_number, raw_line in enumerate(database, start=1):
@@ -282,55 +320,143 @@ def findipadlist(
             if not line:
                 continue
 
+            auto_header_candidate = auto_header_pending
+            auto_header_pending = False
             try:
-                parts = next(csv.reader([line]))
+                parts = next(csv.reader([line], strict=True))
             except csv.Error as error:
-                raise ValueError(
-                    f"{dbfilepath}:{line_number}: invalid CSV row"
-                ) from error
+                message = f"{dbfilepath}:{line_number}: invalid CSV row"
+                if not tolerate_invalid:
+                    raise ValueError(message) from error
+                warnings.append(message)
+                continue
 
             if header_pending:
-                normalized_headers = [part.strip().casefold() for part in parts]
-                requested_header = ip_column_header.strip().casefold()
-                if requested_header not in normalized_headers:
-                    raise ValueError(
+                headers = tuple(parts)
+                header_line_number = line_number
+                cidr_column = _find_header_column(
+                    headers,
+                    ip_column_header,
+                    dbfilepath,
+                    line_number,
+                    warnings,
+                )
+                if cidr_column is None:
+                    message = (
                         f"{dbfilepath}:{line_number}: column header "
                         f"'{ip_column_header}' not found"
                     )
-                cidr_column = normalized_headers.index(requested_header)
+                    if not tolerate_invalid:
+                        raise ValueError(message)
+                    warnings.append(message)
+                    return [], None, warnings
                 header_pending = False
                 continue
 
+            if auto_header_candidate:
+                normalized_headers = [part.strip().casefold() for part in parts]
+                if "ipaddress" in normalized_headers:
+                    headers = tuple(parts)
+                    header_line_number = line_number
+                    cidr_column = _find_header_column(
+                        headers,
+                        "IPAddress",
+                        dbfilepath,
+                        line_number,
+                        warnings,
+                    )
+                    continue
+
             if len(parts) <= cidr_column:
-                raise ValueError(
+                message = (
                     f"{dbfilepath}:{line_number}: expected "
                     f"a column at index {cidr_column}"
                 )
+                if not tolerate_invalid:
+                    raise ValueError(message)
+                warnings.append(message)
+                continue
             cidr = parts[cidr_column].strip()
             try:
                 network = ipaddress.ip_network(cidr, strict=False)
             except ValueError as error:
-                raise ValueError(
-                    f"{dbfilepath}:{line_number}: invalid CIDR '{cidr}'"
-                ) from error
+                message = f"{dbfilepath}:{line_number}: invalid CIDR '{cidr}'"
+                if not tolerate_invalid:
+                    raise ValueError(message) from error
+                warnings.append(message)
+                continue
 
-            if address.version == network.version and address in network:
-                matching_networks.append((network.prefixlen, line))
+            records.append(
+                _NetworkRecord(
+                    network,
+                    line,
+                    tuple(parts),
+                    line_number,
+                )
+            )
 
     if header_pending:
-        raise ValueError(
-            f"{dbfilepath}: column header '{ip_column_header}' not found"
+        message = f"{dbfilepath}: column header '{ip_column_header}' not found"
+        if not tolerate_invalid:
+            raise ValueError(message)
+        warnings.append(message)
+        if annotation_header is not None:
+            warnings.append(
+                f"{dbfilepath}: column header "
+                f"'{annotation_header}' not found"
+            )
+        return [], None, warnings
+
+    annotation_field = None
+    if annotation_header is not None:
+        column = (
+            _find_header_column(
+                headers,
+                annotation_header,
+                dbfilepath,
+                header_line_number,
+                warnings,
+            )
+            if headers is not None
+            else None
         )
+        if column is not None:
+            annotation_field = (headers[column].strip(), column)
+        else:
+            warnings.append(
+                f"{dbfilepath}: column header '{annotation_header}' not found"
+            )
 
-    if not matching_networks:
-        return []
+    return records, annotation_field, warnings
 
-    most_specific_prefix = max(prefix for prefix, _ in matching_networks)
-    return [
-        line
-        for prefix, line in matching_networks
-        if prefix == most_specific_prefix
-    ][:1]
+
+def _find_local_record(address, records):
+    best_match = None
+    for record in records:
+        if (
+            address.version == record.network.version
+            and address in record.network
+            and (
+                best_match is None
+                or record.network.prefixlen > best_match.network.prefixlen
+            )
+        ):
+            best_match = record
+    return best_match
+
+
+def findipadlist(
+    findaddr="1.1.1.1",
+    dbfilepath=DEFAULT_DB_PATH,
+    ip_column_header=None,
+):
+    address = ipaddress.ip_address(findaddr.split("%", 1)[0])
+    records, _, _ = _load_network_records(
+        dbfilepath,
+        ip_column_header,
+    )
+    match = _find_local_record(address, records)
+    return [match.raw_line] if match is not None else []
 
 
 def get_proxy_credentials():
@@ -402,6 +528,7 @@ def process_multiline(
     proxy_options,
     dbfilepath=DEFAULT_DB_PATH,
     ip_column_header=None,
+    annotation_header=None,
 ):
     input_text = get_multiline_input()
     lines = input_text.splitlines()
@@ -412,8 +539,32 @@ def process_multiline(
         for address in addresses
     ))
 
+    if all_addresses:
+        try:
+            records, annotation_field, database_warnings = (
+                _load_network_records(
+                    dbfilepath,
+                    ip_column_header,
+                    annotation_header,
+                    tolerate_invalid=True,
+                )
+            )
+        except (OSError, UnicodeDecodeError) as error:
+            records = []
+            annotation_field = None
+            database_warnings = [
+                f"could not read local network database '{dbfilepath}': {error}"
+            ]
+        for warning in database_warnings:
+            print(f"Warning: {warning}", file=sys.stderr)
+    else:
+        records = []
+        annotation_field = None
     local_matches = {
-        address: findipadlist(address, dbfilepath, ip_column_header)
+        address: _find_local_record(
+            ipaddress.ip_address(address),
+            records,
+        )
         for address in all_addresses
     }
     public_addresses = [
@@ -445,11 +596,20 @@ def process_multiline(
             if not is_public and not local_match:
                 continue
 
+            extra_field = None
+            if local_match is not None and annotation_field is not None:
+                header, column = annotation_field
+                if column < len(local_match.columns):
+                    value = local_match.columns[column]
+                    if value:
+                        extra_field = (header, value)
+
             details.append(
                 format_multiline_match(
                     address,
                     location,
                     local_match,
+                    extra_field,
                 )
             )
 
@@ -459,20 +619,31 @@ def process_multiline(
             print(line)
 
 
-def format_multiline_match(ip_address, location, local_matches):
-    if local_matches:
-        local_host = local_matches[0].split(",", 1)[0]
+def format_multiline_match(ip_address, location, local_match, extra_field=None):
+    if local_match is not None:
+        local_host = local_match.raw_line.split(",", 1)[0]
         as_name = location.get("as") if location else None
-        return (
+        annotation = (
             f"[{ip_address}] as:{as_name},"
             f"country:{local_host[:3]},host:{local_host}"
         )
+        if extra_field is not None:
+            header, value = extra_field
+            annotation += f",{header}:{_format_annotation_value(value)}"
+        return annotation
 
     return (
         f'[{ip_address}] as:{location.get("as")},'
         f'country:{location.get("countryCode")},'
         f'region:{location.get("region")}'
     )
+
+
+def _format_annotation_value(value):
+    if any(character in value for character in ',;:"'):
+        escaped_value = value.replace('"', '""')
+        return f'"{escaped_value}"'
+    return value
 
 
 def process_ip(ip_address, full_detail, proxy_options):

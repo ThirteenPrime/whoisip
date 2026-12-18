@@ -68,6 +68,29 @@ most-specific CIDR is used; equal-prefix ties use the first matching row.
 Local matches retain the existing output convention where `country` contains
 the first three characters of the hostname.
 
+Headered CSV databases can identify the CIDR column with an `IPAddress` header,
+in any column position. Header names are matched case-insensitively after
+trimming whitespace. If there is no `IPAddress` header, whoisip uses the
+legacy second-column format. Use `--ip-column-header HEADER` to select a
+differently named CIDR column in a headered database. The first data column
+continues to supply the `host` value and its first three characters for
+`country`.
+
+In multiline mode, `--annotation-header HEADER` appends one selected
+header/value pair from the matching local record:
+
+```sh
+python whoisip.py -m --dbfilepath networks.csv --annotation-header site
+```
+
+The database is loaded once per multiline run. Malformed rows are skipped with
+a warning. If the database cannot be read or an explicitly selected CIDR
+header is missing, whoisip warns and continues public-IP lookups without local
+annotations. Missing annotation headers are also warned about; empty values
+are omitted. Duplicate selected headers use the first column with a warning.
+Metadata values containing annotation separators or quotes are quoted, with
+embedded quotes doubled.
+
 ## Proxy
 
 Use `-p HOST:PORT` to route requests through an HTTP proxy. The program prompts

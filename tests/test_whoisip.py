@@ -79,6 +79,374 @@ class ApiBatchTests(unittest.TestCase):
 
 
 class ProcessMultilineTests(unittest.TestCase):
+    def test_headered_cidr_accepts_host_bits(self):
+        input_text = "hop 1 10.1.1.2"
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "networks.csv"
+            database.write_text(
+                "Name,IPAddress\n"
+                "router,10.1.1.1/24\n",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            with patch(
+                "whoisip.get_multiline_input",
+                return_value=input_text,
+            ):
+                with contextlib.redirect_stdout(stdout):
+                    whoisip.process_multiline({}, database)
+
+        self.assertIn(
+            "[10.1.1.2] as:None,country:rou,host:router",
+            stdout.getvalue(),
+        )
+
+    def test_equal_prefix_matches_keep_first_row_metadata(self):
+        input_text = "hop 1 10.1.1.1"
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "networks.csv"
+            database.write_text(
+                "Name,IPAddress,Site\n"
+                "first,10.0.0.0/8,first-site\n"
+                "second,10.0.0.0/8,second-site\n",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            with patch(
+                "whoisip.get_multiline_input",
+                return_value=input_text,
+            ):
+                with contextlib.redirect_stdout(stdout):
+                    whoisip.process_multiline(
+                        {},
+                        database,
+                        annotation_header="Site",
+                    )
+
+        self.assertIn(
+            "[10.1.1.1] as:None,country:fir,host:first,Site:first-site",
+            stdout.getvalue(),
+        )
+        self.assertNotIn("second-site", stdout.getvalue())
+
+    def test_empty_selected_metadata_value_is_omitted(self):
+        input_text = "hop 1 10.1.1.1"
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "networks.csv"
+            database.write_text(
+                "Name,IPAddress,Site\n"
+                "router,10.0.0.0/8,\n",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with patch(
+                "whoisip.get_multiline_input",
+                return_value=input_text,
+            ):
+                with contextlib.redirect_stdout(stdout):
+                    with contextlib.redirect_stderr(stderr):
+                        whoisip.process_multiline(
+                            {},
+                            database,
+                            annotation_header="Site",
+                        )
+
+        self.assertIn(
+            "[10.1.1.1] as:None,country:rou,host:router",
+            stdout.getvalue(),
+        )
+        self.assertNotIn("Site:", stdout.getvalue())
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_missing_cidr_override_warns_and_skips_local_matching(self):
+        input_text = "hop 1 8.8.8.8"
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "networks.csv"
+            database.write_text(
+                "Name,IPAddress\n"
+                "router,8.8.8.0/24\n",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with patch(
+                "whoisip.get_multiline_input",
+                return_value=input_text,
+            ):
+                with patch(
+                    "whoisip.make_proxy_request",
+                    return_value=[
+                        {
+                            "status": "success",
+                            "as": "AS15169 Google LLC",
+                            "countryCode": "US",
+                            "region": "CA",
+                        }
+                    ],
+                ):
+                    with contextlib.redirect_stdout(stdout):
+                        with contextlib.redirect_stderr(stderr):
+                            whoisip.process_multiline(
+                                {},
+                                database,
+                                ip_column_header="network",
+                            )
+
+        self.assertIn(
+            "[8.8.8.8] as:AS15169 Google LLC,country:US,region:CA",
+            stdout.getvalue(),
+        )
+        self.assertIn("column header 'network' not found", stderr.getvalue())
+
+    def test_input_without_addresses_does_not_read_database_or_call_provider(self):
+        input_text = "trace contains no address"
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "missing.csv"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with patch(
+                "whoisip.get_multiline_input",
+                return_value=input_text,
+            ):
+                with patch("whoisip.make_proxy_request") as request:
+                    with contextlib.redirect_stdout(stdout):
+                        with contextlib.redirect_stderr(stderr):
+                            whoisip.process_multiline({}, database)
+
+        self.assertIn(input_text, stdout.getvalue())
+        self.assertEqual(stderr.getvalue(), "")
+        request.assert_not_called()
+
+    def test_unreadable_database_warns_and_continues_public_lookups(self):
+        input_text = "hop 1 8.8.8.8"
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "missing.csv"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with patch(
+                "whoisip.get_multiline_input",
+                return_value=input_text,
+            ):
+                with patch(
+                    "whoisip.make_proxy_request",
+                    return_value=[
+                        {
+                            "status": "success",
+                            "as": "AS15169 Google LLC",
+                            "countryCode": "US",
+                            "region": "CA",
+                        }
+                    ],
+                ) as request:
+                    with contextlib.redirect_stdout(stdout):
+                        with contextlib.redirect_stderr(stderr):
+                            whoisip.process_multiline({}, database)
+
+        self.assertEqual(
+            json.loads(request.call_args.kwargs["body"]),
+            ["8.8.8.8"],
+        )
+        self.assertIn(
+            "[8.8.8.8] as:AS15169 Google LLC,country:US,region:CA",
+            stdout.getvalue(),
+        )
+        self.assertIn("could not read local network database", stderr.getvalue())
+
+    def test_quotes_metadata_values_that_contain_annotation_delimiters(self):
+        input_text = "hop 1 10.1.1.1"
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "networks.csv"
+            database.write_text(
+                'Name,IPAddress,Site\n'
+                'router,10.0.0.0/8,"West, Ops; ""Main"""\n',
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            with patch(
+                "whoisip.get_multiline_input",
+                return_value=input_text,
+            ):
+                with contextlib.redirect_stdout(stdout):
+                    whoisip.process_multiline(
+                        {},
+                        database,
+                        annotation_header="Site",
+                    )
+
+        self.assertIn(
+            '[10.1.1.1] as:None,country:rou,host:router,Site:"West, Ops; ""Main"""',
+            stdout.getvalue(),
+        )
+
+    def test_missing_metadata_header_warns_and_keeps_local_annotation(self):
+        input_text = "hop 1 10.1.1.1"
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "networks.csv"
+            database.write_text(
+                "Name,IPAddress\n"
+                "router,10.0.0.0/8\n",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with patch(
+                "whoisip.get_multiline_input",
+                return_value=input_text,
+            ):
+                with contextlib.redirect_stdout(stdout):
+                    with contextlib.redirect_stderr(stderr):
+                        whoisip.process_multiline(
+                            {},
+                            database,
+                            annotation_header="Site",
+                        )
+
+        self.assertIn(
+            "[10.1.1.1] as:None,country:rou,host:router",
+            stdout.getvalue(),
+        )
+        self.assertIn("column header 'Site' not found", stderr.getvalue())
+
+    def test_uses_first_duplicate_headers_and_warns(self):
+        input_text = "hop 1 10.1.1.1"
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "networks.csv"
+            database.write_text(
+                "Name,IPAddress, IPADDRESS ,Site, site \n"
+                "router,10.0.0.0/8,192.168.0.0/16,first,second\n",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with patch(
+                "whoisip.get_multiline_input",
+                return_value=input_text,
+            ):
+                with contextlib.redirect_stdout(stdout):
+                    with contextlib.redirect_stderr(stderr):
+                        whoisip.process_multiline(
+                            {},
+                            database,
+                            annotation_header="SITE",
+                        )
+
+        self.assertIn(
+            "[10.1.1.1] as:None,country:rou,host:router,Site:first",
+            stdout.getvalue(),
+        )
+        self.assertIn("duplicate column header 'IPAddress'", stderr.getvalue())
+        self.assertIn("duplicate column header 'Site'", stderr.getvalue())
+
+    def test_skips_invalid_database_rows_and_continues_public_lookups(self):
+        input_text = "hop 1 8.8.8.8 10.1.1.1"
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "networks.csv"
+            database.write_text(
+                "Name,IPAddress,Site\n"
+                "broken,not-a-cidr,ignored\n"
+                '"malformed,10.1.1.1/32,lab\n'
+                "router,10.0.0.0/8,lab\n",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with patch(
+                "whoisip.get_multiline_input",
+                return_value=input_text,
+            ):
+                with patch(
+                    "whoisip.make_proxy_request",
+                    return_value=[
+                        {
+                            "status": "success",
+                            "as": "AS15169 Google LLC",
+                            "countryCode": "US",
+                            "region": "CA",
+                        }
+                    ],
+                ) as request:
+                    with contextlib.redirect_stdout(stdout):
+                        with contextlib.redirect_stderr(stderr):
+                            whoisip.process_multiline(
+                                {},
+                                database,
+                                annotation_header="Site",
+                            )
+
+        self.assertEqual(
+            json.loads(request.call_args.kwargs["body"]),
+            ["8.8.8.8"],
+        )
+        self.assertIn(
+            "[10.1.1.1] as:None,country:rou,host:router,Site:lab",
+            stdout.getvalue(),
+        )
+        self.assertIn("{}:2:".format(database), stderr.getvalue())
+        self.assertIn("invalid CIDR 'not-a-cidr'", stderr.getvalue())
+        self.assertIn("{}:3: invalid CSV row".format(database), stderr.getvalue())
+
+    def test_uses_ipaddress_header_and_appends_selected_metadata(self):
+        input_text = "hop 1 10.1.1.1"
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "networks.csv"
+            database.write_text(
+                "name, interface , IpAddress , Department\n"
+                "router,if0,10.0.0.0/8,lab\n",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with patch(
+                "whoisip.get_multiline_input",
+                return_value=input_text,
+            ):
+                with contextlib.redirect_stdout(stdout):
+                    with contextlib.redirect_stderr(stderr):
+                        whoisip.process_multiline(
+                            {},
+                            database,
+                            annotation_header=" department ",
+                        )
+
+        self.assertIn(
+            "[10.1.1.1] as:None,country:rou,host:router,Department:lab",
+            stdout.getvalue(),
+        )
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_reads_database_once_for_multiple_addresses(self):
+        input_text = "hop 1 10.1.1.1 10.2.2.2"
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "intdb"
+            database.write_text(
+                "private,10.0.0.0/8,if0\n",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            database_reads = []
+            real_open = open
+
+            def count_database_reads(path, *args, **kwargs):
+                if Path(path) == database:
+                    database_reads.append(Path(path))
+                return real_open(path, *args, **kwargs)
+
+            with patch(
+                "whoisip.get_multiline_input",
+                return_value=input_text,
+            ):
+                with patch("builtins.open", side_effect=count_database_reads):
+                    with contextlib.redirect_stdout(stdout):
+                        with contextlib.redirect_stderr(stderr):
+                            whoisip.process_multiline({}, database)
+
+        self.assertEqual(len(database_reads), 1)
+        self.assertIn("[10.1.1.1] as:None,country:pri,host:private", stdout.getvalue())
+        self.assertIn("[10.2.2.2] as:None,country:pri,host:private", stdout.getvalue())
+        self.assertEqual(stderr.getvalue(), "")
+
     def test_annotates_all_addresses_and_looks_up_only_public_addresses(self):
         input_text = (
             "hop 1 8.8.8.8 fe80::1%eth0 8.8.8.8\n"

@@ -54,11 +54,14 @@ class DatabaseOptionsTests(unittest.TestCase):
             "networks.csv",
             "--ip-column-header",
             "ip_address",
+            "--annotation-header",
+            "site",
             "-m",
         ])
 
         self.assertEqual(args.dbfilepath, Path("networks.csv"))
         self.assertEqual(args.ip_column_header, "ip_address")
+        self.assertEqual(args.annotation_header, "site")
 
     def test_parser_accepts_username_path_template(self):
         template = r"C:\Users\{username}\data\intdb"

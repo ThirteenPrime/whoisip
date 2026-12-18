@@ -8,7 +8,7 @@ This context describes adding IP information to user-supplied trace text by comb
 Text supplied for enrichment, containing zero or more IP addresses on each line.
 
 **Address annotation**:
-Information associated with an IP address found in trace text, from public geolocation or a local network record.
+Information associated with an IP address found in trace text, from public geolocation or a **Local network record**.
 
 **Local network record**:
-A hostname, network range, and interface associated with an address used by the local environment.
+An IP network and its descriptive metadata, used to annotate matching addresses. Hostname and interface are common metadata fields.
