@@ -272,10 +272,11 @@ def load_interface_database(dbfilepath, ip_column_header=None):
             continue
         cidr = parts[cidr_column]
         try:
-            network = ipaddress.ip_network(cidr, strict=False)
+            interface = ipaddress.ip_interface(cidr)
         except ValueError:
             invalid_cidr_count += 1
             continue
+        network = interface.network
 
         if len(parts) > len(column_names):
             extra_headers = [
@@ -292,6 +293,7 @@ def load_interface_database(dbfilepath, ip_column_header=None):
         records.append(
             {
                 "network": network,
+                "address": interface.ip,
                 "raw": line,
                 "columns": columns,
                 "first_column": first_non_cidr,
@@ -323,17 +325,16 @@ def find_local_record(address, records):
     if isinstance(address, str):
         address = ipaddress.ip_address(address.split("%", 1)[0])
     best_match = None
+    best_key = None
     for record in records:
         network = record["network"]
-        if (
-            network.version == address.version
-            and address in network
-            and (
-                best_match is None
-                or network.prefixlen > best_match["network"].prefixlen
-            )
-        ):
+        if network.version != address.version or address not in network:
+            continue
+        is_exact = record.get("address") == address
+        key = (is_exact, network.prefixlen)
+        if best_key is None or key > best_key:
             best_match = record
+            best_key = key
     return best_match
 
 

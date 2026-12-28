@@ -23,7 +23,8 @@ __main__
 process_multiline()
   -> get_multiline_input() [stdin until END]
   -> extract_ip_addresses() per line [normalize, deduplicate IPv4/IPv6]
-  -> find_local_record() per address [in-memory; most-specific, first tie]
+  -> find_local_record() per address [in-memory; exact host IP first,
+                                      then most-specific CIDR, then first tie]
   -> select public addresses, skipping private/local-only addresses
   -> lookup_locations(public_addresses, proxy_options)
      -> batch addresses in groups of 100

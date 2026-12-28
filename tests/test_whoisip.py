@@ -72,6 +72,27 @@ class DatabaseTests(unittest.TestCase):
                 ["v6,2001:db8::/32,if2"],
             )
 
+    def test_exact_host_address_beats_first_overlapping_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "networks.csv"
+            database.write_text(
+                "Node,IP_address,NodeIntShort\n"
+                "first,1.1.1.1/30,one\n"
+                "second,1.1.1.2/30,two\n",
+                encoding="utf-8",
+            )
+
+            records, _ = whoisip.load_interface_database(database)
+
+        self.assertEqual(
+            whoisip.find_local_record("1.1.1.2", records)["columns"]["Node"],
+            "second",
+        )
+        self.assertEqual(
+            whoisip.find_local_record("1.1.1.3", records)["columns"]["Node"],
+            "first",
+        )
+
     def test_skips_invalid_cidrs_and_reports_summary(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "networks.csv"

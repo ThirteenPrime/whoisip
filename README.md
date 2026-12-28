@@ -82,8 +82,9 @@ the legacy headerless format is assumed: `hostname,CIDR,interface` per line.
 
 Every database row is loaded once into a dictionary keyed by its CSV headers.
 IPv4 and IPv6 CIDRs are both accepted. When an address matches overlapping
-entries, the most-specific CIDR is used; equal-prefix ties use the first
-matching row. Invalid CIDR rows are skipped and reported in one warning.
+entries, an exact host-address match is preferred first, then the most-specific
+CIDR; remaining equal-prefix ties use the first matching row. Invalid CIDR rows
+are skipped and reported in one warning.
 
 Local annotations are merged with ip-api location data, with local database
 values taking precedence for matching annotation keys. By default, local
