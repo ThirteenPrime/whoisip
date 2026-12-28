@@ -1,13 +1,12 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import whoisip
 
 
 class DatabaseOptionsTests(unittest.TestCase):
-    def test_findipadlist_uses_cidr_column_named_by_header(self):
+    def test_loads_cidr_column_named_by_header(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "networks.csv"
             database.write_text(
@@ -17,60 +16,48 @@ class DatabaseOptionsTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            result = whoisip.findipadlist(
-                "10.2.3.4",
+            records, warnings = whoisip.load_interface_database(
                 database,
                 ip_column_header="IP_ADDRESS",
             )
 
-        self.assertEqual(result, ["lab,if1,10.2.0.0/16"])
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["columns"]["name"], "lab")
+        self.assertEqual(records[0]["columns"]["interface"], "if1")
 
-    def test_findipadlist_reports_missing_header(self):
+    def test_reports_missing_header(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "networks.csv"
             database.write_text("name,range\nlab,10.0.0.0/8\n", encoding="utf-8")
 
-            with self.assertRaisesRegex(ValueError, "ip_address.*not found"):
-                whoisip.findipadlist(
-                    "10.2.3.4",
-                    database,
-                    ip_column_header="ip_address",
-                )
-
-    def test_database_path_template_substitutes_current_username(self):
-        with patch("whoisip.getuser", return_value="Ada Lovelace"):
-            database_path = whoisip.resolve_db_filepath(
-                dbfilepath_template=r"C:\Users\{username}\data\intdb"
+            records, warnings = whoisip.load_interface_database(
+                database,
+                ip_column_header="ip_address",
             )
 
-        self.assertEqual(
-            str(database_path),
-            r"C:\Users\Ada Lovelace\data\intdb",
-        )
+        self.assertEqual(records, [])
+        self.assertIn("column header 'ip_address' not found", warnings[0])
 
-    def test_parser_accepts_database_path_and_header(self):
+    def test_parser_accepts_database_and_proxy_options(self):
         args = whoisip.build_parser().parse_args([
             "--dbfilepath",
             "networks.csv",
             "--ip-column-header",
             "ip_address",
-            "--annotation-header",
-            "site",
+            "--proxy",
+            "--proxy-host",
+            "proxy.example.com",
+            "--proxy-port",
+            "8080",
             "-m",
         ])
 
         self.assertEqual(args.dbfilepath, Path("networks.csv"))
         self.assertEqual(args.ip_column_header, "ip_address")
-        self.assertEqual(args.annotation_header, "site")
-
-    def test_parser_accepts_username_path_template(self):
-        template = r"C:\Users\{username}\data\intdb"
-        args = whoisip.build_parser().parse_args([
-            "--dbfilepath-template",
-            template,
-        ])
-
-        self.assertEqual(args.dbfilepath_template, template)
+        self.assertTrue(args.proxy)
+        self.assertEqual(args.proxy_host, "proxy.example.com")
+        self.assertEqual(args.proxy_port, 8080)
 
 
 if __name__ == "__main__":

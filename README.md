@@ -10,7 +10,7 @@ IPv6 addresses, runs on Linux and Windows, and does not run traceroute itself.
 
 The program uses only the Python standard library. In multiline mode, public IP
 addresses are sent to ip-api.com; non-public addresses are only checked against
-the local database.
+the local interface database.
 
 ## Look up one address
 
@@ -24,6 +24,10 @@ Use `-f` to print all fields returned by ip-api.com:
 ```sh
 python whoisip.py -f 8.8.8.8
 ```
+
+For a public address, the compact result includes IP, AS, country, region, and
+ISP. For a non-public address or a failed public lookup, a matching local
+database record is printed instead.
 
 ## Enrich traceroute output
 
@@ -47,7 +51,8 @@ python whoisip.py -m
 
 Paste the trace output, then enter `END` on its own line. The program prints
 each original line once and appends details for each distinct address on it.
-Failed public lookups are counted in a warning on stderr.
+When a line contains more than one address, each annotation is prefixed with
+`[address]`. Local hosts that are found are also collected into a `Path:` line.
 
 The platform launchers forward their arguments to `whoisip.py`:
 
@@ -60,43 +65,49 @@ The platform launchers forward their arguments to `whoisip.py`:
 .\whois.ps1 -m
 ```
 
-## Local network database
+## Interface database
 
-`intdb` contains one `hostname,CIDR,interface` entry per line. Both IPv4 and
-IPv6 CIDRs are accepted. When an address matches overlapping entries, the
-most-specific CIDR is used; equal-prefix ties use the first matching row.
-Local matches retain the existing output convention where `country` contains
-the first three characters of the hostname.
-
-Headered CSV databases can identify the CIDR column with an `IPAddress` header,
-in any column position. Header names are matched case-insensitively after
-trimming whitespace. If there is no `IPAddress` header, whoisip uses the
-legacy second-column format. Use `--ip-column-header HEADER` to select a
-differently named CIDR column in a headered database. The first data column
-continues to supply the `host` value and its first three characters for
-`country`.
-
-In multiline mode, `--annotation-header HEADER` appends one selected
-header/value pair from the matching local record:
+The default database is `intdb` beside `whoisip.py`. Select another file with
+`-d/--dbfilepath`:
 
 ```sh
-python whoisip.py -m --dbfilepath networks.csv --annotation-header site
+python whoisip.py -m --dbfilepath networks.csv
 ```
 
-The database is loaded once per multiline run. Invalid CIDR rows are skipped
-and reported in one stderr warning with their total count. Malformed CSV and
-short rows continue to produce individual warnings. If the database cannot be
-read or an explicitly selected CIDR header is missing, whoisip warns and
-continues public-IP lookups without local annotations. Missing annotation
-headers are also warned about; empty values are omitted. Duplicate selected
-headers use the first column with a warning. Metadata values containing
-annotation separators or quotes are quoted, with embedded quotes doubled.
+Headered CSV databases identify the CIDR column with an `IPAddress` header,
+including variants such as `IP_address`. Header matching is case-insensitive
+and ignores spaces, underscores, and hyphens. Use `--ip-column-header HEADER`
+to select a differently named CIDR column. If no `IPAddress` header is present,
+the legacy headerless format is assumed: `hostname,CIDR,interface` per line.
+
+Every database row is loaded once into a dictionary keyed by its CSV headers.
+IPv4 and IPv6 CIDRs are both accepted. When an address matches overlapping
+entries, the most-specific CIDR is used; equal-prefix ties use the first
+matching row. Invalid CIDR rows are skipped and reported in one warning.
+
+Local annotations are merged with ip-api location data, with local database
+values taking precedence for matching annotation keys. By default, local
+annotations include:
+
+- `country`: two-character value from `ABCountryLink`/`country`, falling back
+  to the first non-CIDR column
+- `host`: first matching column from `Node`, `hostname`, `Host`, or `Name`
+- `short`: first matching column from `NodeIntShort`, `short`, or `Short`
+- `interface`: first matching `Interface` column
+
+Edit `LOCAL_ANNOTATION_FIELDS` and `LOCAL_COUNTRY_FIELDS` near the top of
+`whoisip.py` to add, remove, or reorder database-backed annotations.
 
 ## Proxy
 
-Use `-p HOST:PORT` to route requests through an HTTP proxy. The program prompts
-for the proxy password:
+Proxy support is disabled by default. Enable it with `-p/--proxy`:
 
 ```sh
-python whoisip.py -p proxy.example.com:8080 8.8.8.8
+python whoisip.py -p 8.8.8.8
+python whoisip.py -p --proxy-host proxy.example.com --proxy-port 8080 -m
 ```
+
+The proxy host and port default to `1.1.1.1:8080` and can also be set with the
+`WHOISIP_PROXY_HOST` and `WHOISIP_PROXY_PORT` environment variables. When the
+proxy is enabled, the program prompts for the proxy password; the username
+comes from `USERNAME`/`USER` or a prompt.

@@ -1,3 +1,4 @@
+
 import argparse
 import base64
 import csv
@@ -8,14 +9,15 @@ import os
 import re
 import sys
 import urllib.parse
-from getpass import getpass, getuser
+from getpass import getpass
 from pathlib import Path
-from typing import NamedTuple, Union
-
 
 API_URL = "http://ip-api.com"
 DEFAULT_DB_PATH = Path(__file__).resolve().with_name("intdb")
-FIELDS = ",".join([
+DEFAULT_PROXY_HOST = os.getenv("WHOISIP_PROXY_HOST", "1.1.1.1")
+DEFAULT_PROXY_PORT = int(os.getenv("WHOISIP_PROXY_PORT", "8080"))
+
+fieldslist = [
     "status",
     "message",
     "country",
@@ -27,7 +29,18 @@ FIELDS = ",".join([
     "org",
     "as",
     "query",
-])
+]
+fields = ",".join(fieldslist)
+
+headers = {
+    "Content-Type": "application/json",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/133.0.0.0 Safari/537.36"
+    ),
+}
+
 IP_CANDIDATE_RE = re.compile(
     r"(?<![A-Za-z0-9])[0-9A-Fa-f:.]+"
     r"(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9])"
@@ -40,116 +53,28 @@ REQUEST_ERRORS = (
     ValueError,
 )
 
+LOCAL_ANNOTATION_FIELDS = {
+    "host": ("Node", "hostname", "Hostname", "host", "name", "Name"),
+    "short": ("NodeIntShort", "short", "Short"),
+    "interface": ("Interface", "interface"),
+}
 
-class _NetworkRecord(NamedTuple):
-    network: Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
-    raw_line: str
-    columns: tuple
-    line_number: int
-
-
-def main(argv=None):
-    args = build_parser().parse_args(argv)
-    print("use -h option for help")
-    proxy_options = get_request_options(args.proxy)
-
-    try:
-        dbfilepath = resolve_db_filepath(
-            args.dbfilepath,
-            args.dbfilepath_template,
-        )
-        if args.multiline:
-            process_multiline(
-                proxy_options,
-                dbfilepath,
-                args.ip_column_header,
-                args.annotation_header,
-            )
-        elif args.ip_address:
-            process_ip(args.ip_address, args.fulldetail, proxy_options)
-        else:
-            print("IP Address not provided")
-    except (OSError, ValueError) as error:
-        print(f"Error: {error}", file=sys.stderr)
-        return 1
-    return 0
+LOCAL_COUNTRY_FIELDS = ("ABCountryLink", "country", "Country")
 
 
-def parse_proxy(value):
-    proxy_url = value if "://" in value else f"//{value}"
-    parsed = urllib.parse.urlsplit(proxy_url)
-
-    try:
-        port = parsed.port
-    except ValueError as error:
-        raise argparse.ArgumentTypeError(
-            "proxy port must be a valid integer"
-        ) from error
-
-    if parsed.hostname is None or port is None:
-        raise argparse.ArgumentTypeError("proxy must be in HOST:PORT format")
-
-    return parsed.hostname, port
+def _normalize_header(value):
+    return re.sub(r"[\s_-]+", "", value.strip()).casefold()
 
 
-def build_parser():
-    parser = argparse.ArgumentParser(
-        description="Get location information for an IP address."
-    )
-    parser.add_argument(
-        "ip_address",
-        nargs="?",
-        default="",
-        help="The IP address to look up.",
-    )
-    parser.add_argument(
-        "-m",
-        "--multiline",
-        action="store_true",
-        help="Read multiple lines of text to look up.",
-    )
-    parser.add_argument(
-        "-f",
-        "--fulldetail",
-        action="store_true",
-        help="Show full details for a single IP address.",
-    )
-    parser.add_argument(
-        "-p",
-        "--proxy",
-        type=parse_proxy,
-        metavar="HOST:PORT",
-        help="Use a proxy in HOST:PORT format.",
-    )
-    db_path_options = parser.add_mutually_exclusive_group()
-    db_path_options.add_argument(
-        "--dbfilepath",
-        type=Path,
-        default=DEFAULT_DB_PATH,
-        help="Path to the local network database.",
-    )
-    db_path_options.add_argument(
-        "--dbfilepath-template",
-        metavar="PATH_TEMPLATE",
-        help=(
-            "Build the database path from a template containing "
-            "{username}, for example 'C:\\Users\\{username}\\intdb'."
-        ),
-    )
-    parser.add_argument(
-        "--ip-column-header",
-        metavar="HEADER",
-        help=(
-            "Read a header row and use this column as the CIDR field "
-            "(for example: ip_address)."
-        ),
-    )
-    parser.add_argument(
-        "--annotation-header",
-        metavar="HEADER",
-        help="Add this local database column to multiline annotations.",
-    )
-    return parser
+def _find_header_value(columns, candidates):
+    normalized_columns = {
+        _normalize_header(key): value for key, value in columns.items()
+    }
+    for candidate in candidates:
+        value = normalized_columns.get(_normalize_header(candidate))
+        if value:
+            return value
+    return None
 
 
 def make_proxy_request(
@@ -238,8 +163,8 @@ def _direct_request_target(parsed_url):
 
 def get_multiline_input():
     print("Enter multiple lines of text. Type 'END' when finished.")
-    input_lines = []
 
+    input_lines = []
     while True:
         line = input()
         if line.strip().upper() == "END":
@@ -274,202 +199,187 @@ def extract_ip_addresses(text):
     return addresses
 
 
-def resolve_db_filepath(dbfilepath=DEFAULT_DB_PATH, dbfilepath_template=None):
-    if dbfilepath_template is None:
-        return Path(dbfilepath).expanduser()
-    return Path(dbfilepath_template.format(username=getuser())).expanduser()
-
-
-def _find_header_column(headers, header, dbfilepath, line_number, warnings):
-    normalized_header = header.strip().casefold()
-    matching_columns = [
-        index
-        for index, value in enumerate(headers)
-        if value.strip().casefold() == normalized_header
-    ]
-    if not matching_columns:
-        return None
-    if len(matching_columns) > 1:
-        name = headers[matching_columns[0]].strip()
-        warning = (
-            f"{dbfilepath}:{line_number}: duplicate column header "
-            f"'{name}'; using first"
-        )
-        if warning not in warnings:
-            warnings.append(warning)
-    return matching_columns[0]
-
-
-def _load_network_records(
-    dbfilepath,
-    ip_column_header=None,
-    annotation_header=None,
-    tolerate_invalid=False,
-):
+def load_interface_database(dbfilepath, ip_column_header=None):
     records = []
     warnings = []
     invalid_cidr_count = 0
-    cidr_column = 1
-    header_pending = ip_column_header is not None
-    auto_header_pending = ip_column_header is None
-    headers = None
-    header_line_number = None
+    rows = []
 
-    with open(dbfilepath, "r", encoding="utf-8") as database:
+    with open(dbfilepath, "r", encoding="utf-8", newline="") as database:
         for line_number, raw_line in enumerate(database, start=1):
             line = raw_line.strip()
             if not line:
                 continue
-
-            auto_header_candidate = auto_header_pending
-            auto_header_pending = False
             try:
-                parts = next(csv.reader([line], strict=True))
+                parts = next(csv.reader([line]))
             except csv.Error as error:
-                message = f"{dbfilepath}:{line_number}: invalid CSV row"
-                if not tolerate_invalid:
-                    raise ValueError(message) from error
-                warnings.append(message)
-                continue
-
-            if header_pending:
-                headers = tuple(parts)
-                header_line_number = line_number
-                cidr_column = _find_header_column(
-                    headers,
-                    ip_column_header,
-                    dbfilepath,
-                    line_number,
-                    warnings,
+                warnings.append(
+                    f"{dbfilepath}:{line_number}: invalid CSV row ({error})"
                 )
-                if cidr_column is None:
-                    message = (
-                        f"{dbfilepath}:{line_number}: column header "
-                        f"'{ip_column_header}' not found"
-                    )
-                    if not tolerate_invalid:
-                        raise ValueError(message)
-                    warnings.append(message)
-                    return [], None, warnings, invalid_cidr_count
-                header_pending = False
                 continue
+            rows.append((line_number, line, [part.strip() for part in parts]))
 
-            if auto_header_candidate:
-                normalized_headers = [part.strip().casefold() for part in parts]
-                if "ipaddress" in normalized_headers:
-                    headers = tuple(parts)
-                    header_line_number = line_number
-                    cidr_column = _find_header_column(
-                        headers,
-                        "IPAddress",
-                        dbfilepath,
-                        line_number,
-                        warnings,
-                    )
-                    continue
+    if not rows:
+        return records, warnings
 
-            if len(parts) <= cidr_column:
-                message = (
-                    f"{dbfilepath}:{line_number}: expected "
-                    f"a column at index {cidr_column}"
-                )
-                if not tolerate_invalid:
-                    raise ValueError(message)
-                warnings.append(message)
-                continue
-            cidr = parts[cidr_column].strip()
-            try:
-                network = ipaddress.ip_network(cidr, strict=False)
-            except ValueError as error:
-                message = f"{dbfilepath}:{line_number}: invalid CIDR '{cidr}'"
-                if not tolerate_invalid:
-                    raise ValueError(message) from error
-                invalid_cidr_count += 1
-                continue
+    first_line_number, _, first_parts = rows[0]
+    normalized_first = [_normalize_header(part) for part in first_parts]
+    explicit_header = ip_column_header is not None
+    has_header = explicit_header or "ipaddress" in normalized_first
 
-            records.append(
-                _NetworkRecord(
-                    network,
-                    line,
-                    tuple(parts),
-                    line_number,
-                )
-            )
-
-    if header_pending:
-        message = f"{dbfilepath}: column header '{ip_column_header}' not found"
-        if not tolerate_invalid:
-            raise ValueError(message)
-        warnings.append(message)
-        if annotation_header is not None:
-            warnings.append(
-                f"{dbfilepath}: column header "
-                f"'{annotation_header}' not found"
-            )
-        return [], None, warnings, invalid_cidr_count
-
-    annotation_field = None
-    if annotation_header is not None:
-        column = (
-            _find_header_column(
-                headers,
-                annotation_header,
-                dbfilepath,
-                header_line_number,
-                warnings,
-            )
-            if headers is not None
-            else None
+    if has_header:
+        header_line_number, _, raw_headers = rows[0]
+        column_names = _unique_column_names(raw_headers)
+        cidr_column = None
+        wanted_header = (
+            ip_column_header if explicit_header else "IPAddress"
         )
-        if column is not None:
-            annotation_field = (headers[column].strip(), column)
-        else:
+        normalized_wanted = _normalize_header(wanted_header)
+        for index, raw_header in enumerate(raw_headers):
+            if _normalize_header(raw_header) == normalized_wanted:
+                cidr_column = index
+                break
+        if cidr_column is None:
             warnings.append(
-                f"{dbfilepath}: column header '{annotation_header}' not found"
+                f"{dbfilepath}:{header_line_number}: column header "
+                f"'{wanted_header}' not found"
             )
+            return records, warnings
+        data_rows = rows[1:]
+        host_column = next(
+            (
+                index
+                for index in range(len(column_names))
+                if index != cidr_column
+            ),
+            None,
+        )
+        first_non_cidr = (
+            column_names[host_column] if host_column is not None else None
+        )
+    else:
+        column_names = ["hostname", "IP_address", "interface"]
+        cidr_column = 1
+        data_rows = rows
+        first_non_cidr = column_names[0]
 
-    return records, annotation_field, warnings, invalid_cidr_count
+    for line_number, line, parts in data_rows:
+        if cidr_column >= len(parts):
+            warnings.append(
+                f"{dbfilepath}:{line_number}: expected "
+                f"a column at index {cidr_column}"
+            )
+            continue
+        cidr = parts[cidr_column]
+        try:
+            network = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            invalid_cidr_count += 1
+            continue
+
+        if len(parts) > len(column_names):
+            extra_headers = [
+                f"column{index + 1}"
+                for index in range(len(column_names), len(parts))
+            ]
+            row_headers = column_names + extra_headers
+        else:
+            row_headers = column_names
+        columns = {
+            header: (parts[index] if index < len(parts) else "")
+            for index, header in enumerate(row_headers)
+        }
+        records.append(
+            {
+                "network": network,
+                "raw": line,
+                "columns": columns,
+                "first_column": first_non_cidr,
+            }
+        )
+
+    if invalid_cidr_count:
+        warnings.append(
+            f"{dbfilepath}: skipped {invalid_cidr_count} rows with invalid CIDRs"
+        )
+    return records, warnings
 
 
-def _find_local_record(address, records):
+def _unique_column_names(headers):
+    names = []
+    counts = {}
+    for header in headers:
+        base = header.strip() or "column"
+        count = counts.get(base, 0) + 1
+        counts[base] = count
+        if count == 1:
+            names.append(base)
+        else:
+            names.append(f"{base}_{count}")
+    return names
+
+
+def find_local_record(address, records):
+    if isinstance(address, str):
+        address = ipaddress.ip_address(address.split("%", 1)[0])
     best_match = None
     for record in records:
+        network = record["network"]
         if (
-            address.version == record.network.version
-            and address in record.network
+            network.version == address.version
+            and address in network
             and (
                 best_match is None
-                or record.network.prefixlen > best_match.network.prefixlen
+                or network.prefixlen > best_match["network"].prefixlen
             )
         ):
             best_match = record
     return best_match
 
 
-def findipadlist(
-    findaddr="1.1.1.1",
-    dbfilepath=DEFAULT_DB_PATH,
-    ip_column_header=None,
-):
-    address = ipaddress.ip_address(findaddr.split("%", 1)[0])
-    records, _, _, _ = _load_network_records(
-        dbfilepath,
-        ip_column_header,
-    )
-    match = _find_local_record(address, records)
-    return [match.raw_line] if match is not None else []
+def findipadlist(findaddr="1.1.1.1", dbfilepath=DEFAULT_DB_PATH):
+    try:
+        address = ipaddress.ip_address(findaddr.split("%", 1)[0])
+    except ValueError:
+        return []
+    records, _ = load_interface_database(dbfilepath)
+    match = find_local_record(address, records)
+    return [match["raw"]] if match is not None else []
 
 
-def get_proxy_credentials():
-    proxy_user = os.getenv("USERNAME") or os.getenv("USER")
-    if proxy_user is None:
-        proxy_user = input("Proxy username: ")
-    proxy_pass = getpass(f"{proxy_user}@password:")
-    return proxy_user, proxy_pass
+def build_local_info(record):
+    if record is None:
+        return {}
+    columns = record["columns"]
+    info = {}
+    for label, candidates in LOCAL_ANNOTATION_FIELDS.items():
+        value = _find_header_value(columns, candidates)
+        if value:
+            info[label] = value
+    return info
 
 
-def get_request_options(proxy):
-    if proxy is None:
+def local_country(record):
+    if record is None:
+        return None
+    columns = record["columns"]
+    value = _find_header_value(columns, LOCAL_COUNTRY_FIELDS)
+    if not value:
+        first_column = record.get("first_column")
+        value = columns.get(first_column) if first_column else None
+    return value[:2] if value else None
+
+
+def formatlistdictbykeys(primarykey="query", inputlist=[]):
+    data = {}
+    for item in inputlist:
+        if isinstance(item, dict) and primarykey in item:
+            data[item[primarykey]] = item
+    return data
+
+
+def get_proxy_options(enabled, proxy_host, proxy_port):
+    if not enabled:
         return {
             "proxy_host": None,
             "proxy_port": None,
@@ -477,8 +387,11 @@ def get_request_options(proxy):
             "proxy_pass": None,
         }
 
-    proxy_host, proxy_port = proxy
-    proxy_user, proxy_pass = get_proxy_credentials()
+    proxy_user = os.getenv("USERNAME") or os.getenv("USER") or input(
+        "Proxy username: "
+    )
+    print(f"password required for webproxy server:{proxy_host}:{proxy_port}")
+    proxy_pass = getpass(f"{proxy_user}@password:")
     return {
         "proxy_host": proxy_host,
         "proxy_port": proxy_port,
@@ -495,16 +408,16 @@ def _request_options(proxy_options):
     }
 
 
-def _lookup_locations(ip_addresses, proxy_options):
+def lookup_locations(ip_addresses, proxy_options):
     locations = {}
     failures = 0
     for start in range(0, len(ip_addresses), 100):
         batch = ip_addresses[start:start + 100]
         try:
             response = make_proxy_request(
-                f"{API_URL}/batch?fields={FIELDS}",
+                f"{API_URL}/batch?fields={fields}",
                 method="POST",
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 body=json.dumps(batch),
                 **_request_options(proxy_options),
             )
@@ -521,18 +434,68 @@ def _lookup_locations(ip_addresses, proxy_options):
                 failures += 1
                 continue
             locations[address] = result
-
     return locations, failures
 
 
-def process_multiline(
-    proxy_options,
-    dbfilepath=DEFAULT_DB_PATH,
-    ip_column_header=None,
-    annotation_header=None,
-):
-    input_text = get_multiline_input()
-    lines = input_text.splitlines()
+def build_location_info(location):
+    if not location:
+        return {}
+    return {
+        "as": location.get("as"),
+        "country": location.get("countryCode"),
+        "region": location.get("region"),
+    }
+
+
+def merge_annotation_info(location, record):
+    location_info = build_location_info(location)
+    if record is None:
+        return location_info
+
+    local_info = build_local_info(record)
+    country = local_country(record)
+    if country is not None:
+        local_info["country"] = country
+
+    local_columns = {
+        _normalize_header(key): value
+        for key, value in record["columns"].items()
+        if value
+    }
+    for key in ("as", "region"):
+        if key in local_columns:
+            local_info[key] = local_columns[key]
+
+    return {**location_info, **local_info}
+
+
+def format_annotation(location, record=None):
+    info = merge_annotation_info(location, record)
+    if not info:
+        return None
+    if record is not None:
+        keys = ["as", "country"]
+        keys.extend(
+            label for label in LOCAL_ANNOTATION_FIELDS
+            if label not in keys
+        )
+        keys.extend(
+            key for key in info
+            if key not in keys and key != "region"
+        )
+    else:
+        keys = ["as", "country", "region"]
+
+    return ",".join(
+        f"{key}:{info[key]}"
+        for key in keys
+        if key in info
+    )
+
+
+def process_multiline(args, proxy_options, records):
+    inputlines = get_multiline_input()
+    lines = inputlines.splitlines()
     addresses_by_line = [extract_ip_addresses(line) for line in lines]
     all_addresses = list(dict.fromkeys(
         address
@@ -540,40 +503,8 @@ def process_multiline(
         for address in addresses
     ))
 
-    if all_addresses:
-        try:
-            (
-                records,
-                annotation_field,
-                database_warnings,
-                invalid_cidr_count,
-            ) = (
-                _load_network_records(
-                    dbfilepath,
-                    ip_column_header,
-                    annotation_header,
-                    tolerate_invalid=True,
-                )
-            )
-        except (OSError, UnicodeDecodeError) as error:
-            records = []
-            annotation_field = None
-            database_warnings = [
-                f"could not read local network database '{dbfilepath}': {error}"
-            ]
-            invalid_cidr_count = 0
-        for warning in database_warnings:
-            print(f"Warning: {warning}", file=sys.stderr)
-        if invalid_cidr_count:
-            print(
-                f"Warning: skipped {invalid_cidr_count} rows with invalid CIDRs.",
-                file=sys.stderr,
-            )
-    else:
-        records = []
-        annotation_field = None
     local_matches = {
-        address: _find_local_record(
+        address: find_local_record(
             ipaddress.ip_address(address),
             records,
         )
@@ -584,7 +515,7 @@ def process_multiline(
         for address in all_addresses
         if ipaddress.ip_address(address).is_global
     ]
-    locations, failed_lookups = _lookup_locations(
+    locations, failed_lookups = lookup_locations(
         public_addresses,
         proxy_options,
     )
@@ -595,110 +526,182 @@ def process_multiline(
             file=sys.stderr,
         )
 
-    print("**********output**********")
+    print(f'{"*" * 10}output{"*" * 10}')
+    nodelist = []
     for line, addresses in zip(lines, addresses_by_line):
-        details = []
+        annotations = []
         for address in addresses:
             location = locations.get(address)
-            local_match = local_matches[address]
+            local_match = local_matches.get(address)
             is_public = ipaddress.ip_address(address).is_global
 
-            if is_public and location is None:
+            if local_match is not None or (is_public and location is not None):
+                annotation = format_annotation(location, local_match)
+                if local_match is not None:
+                    info = build_local_info(local_match)
+                    node = info.get("host")
+                    if node:
+                        nodelist.append(
+                            node.lower().replace("-core0", "c")
+                        )
+            else:
                 continue
-            if not is_public and not local_match:
-                continue
 
-            extra_field = None
-            if local_match is not None and annotation_field is not None:
-                header, column = annotation_field
-                if column < len(local_match.columns):
-                    value = local_match.columns[column]
-                    if value:
-                        extra_field = (header, value)
+            if len(addresses) > 1:
+                annotation = f"[{address}] {annotation}"
+            annotations.append(annotation)
 
-            details.append(
-                format_multiline_match(
-                    address,
-                    location,
-                    local_match,
-                    extra_field,
-                )
-            )
-
-        if details:
-            print(f"{line} -> {'; '.join(details)}")
+        if annotations:
+            print(f"{line} -> {'; '.join(annotations)}")
         else:
             print(line)
 
-
-def format_multiline_match(ip_address, location, local_match, extra_field=None):
-    if local_match is not None:
-        local_host = local_match.raw_line.split(",", 1)[0]
-        as_name = location.get("as") if location else None
-        annotation = (
-            f"[{ip_address}] as:{as_name},"
-            f"country:{local_host[:3]},host:{local_host}"
-        )
-        if extra_field is not None:
-            header, value = extra_field
-            annotation += f",{header}:{_format_annotation_value(value)}"
-        return annotation
-
-    return (
-        f'[{ip_address}] as:{location.get("as")},'
-        f'country:{location.get("countryCode")},'
-        f'region:{location.get("region")}'
-    )
+    if nodelist:
+        nodelist = list(dict.fromkeys(nodelist))
+        path = "<>".join(nodelist)
+        print(f"\nPath:{path}")
 
 
-def _format_annotation_value(value):
-    if any(character in value for character in ',;:"'):
-        escaped_value = value.replace('"', '""')
-        return f'"{escaped_value}"'
-    return value
-
-
-def process_ip(ip_address, full_detail, proxy_options):
+def process_ip(ip_address, args, proxy_options, records):
     address = ipaddress.ip_address(ip_address.split("%", 1)[0])
-    encoded_address = urllib.parse.quote(str(address), safe=":")
-    try:
-        location_data = make_proxy_request(
-            f"{API_URL}/json/{encoded_address}?fields={FIELDS}",
-            **_request_options(proxy_options),
-        )
-    except REQUEST_ERRORS as error:
+    location_data = None
+    if address.is_global:
+        encoded_address = urllib.parse.quote(str(address), safe=":")
+        try:
+            location_data = make_proxy_request(
+                f"{API_URL}/json/{encoded_address}?fields={fields}",
+                headers=headers,
+                **_request_options(proxy_options),
+            )
+        except REQUEST_ERRORS as error:
+            print(f"Error fetching IP details for {address}: {error}",
+                  file=sys.stderr)
+        if isinstance(location_data, dict):
+            if location_data.get("status") != "success":
+                print(
+                    f'IP lookup failed for {address}: '
+                    f'{location_data.get("message", "unknown error")}',
+                    file=sys.stderr,
+                )
+                location_data = None
+        else:
+            location_data = None
+
+    local_match = find_local_record(address, records)
+    if location_data:
+        if args.fulldetail:
+            for key, value in location_data.items():
+                print(f"{key}:{value}")
+            return
         print(
-            f"Error fetching IP details for {address}: {error}",
-            file=sys.stderr,
+            f'ip:{location_data.get("query")},'
+            f'as:{location_data.get("as")},'
+            f'country:{location_data.get("countryCode")},'
+            f'region:{location_data.get("region")},'
+            f'isp:{location_data.get("isp")}'
         )
         return
 
-    if not isinstance(location_data, dict):
-        print(
-            f"Error fetching IP details for {address}: invalid response",
-            file=sys.stderr,
-        )
-        return
-    if location_data.get("status") != "success":
-        message = location_data.get("message", "lookup failed")
-        print(
-            f"IP lookup failed for {address}: {message}",
-            file=sys.stderr,
-        )
+    if local_match is not None:
+        print(format_annotation(location_data, local_match))
         return
 
-    if full_detail:
-        for key, value in location_data.items():
-            print(f"{key}:{value}")
-        return
+    print(f"Failed to retrieve location information for {address}")
 
-    print(
-        f'ip:{location_data.get("query")},'
-        f'as:{location_data.get("as")},'
-        f'country:{location_data.get("countryCode")},'
-        f'region:{location_data.get("region")},'
-        f'isp:{location_data.get("isp")}'
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="Get location information for an IP address."
     )
+    parser.add_argument(
+        "ip_address",
+        nargs="?",
+        default="",
+        help="The IP address to look up.",
+    )
+    parser.add_argument(
+        "-m",
+        "--multiline",
+        default=False,
+        action="store_true",
+        help="multiline input to look up",
+    )
+    parser.add_argument(
+        "-f",
+        "--fulldetail",
+        default=False,
+        action="store_true",
+        help="show full details, only available for single input",
+    )
+    parser.add_argument(
+        "-p",
+        "--proxy",
+        default=False,
+        action="store_true",
+        help="enable proxy (disabled by default)",
+    )
+    parser.add_argument(
+        "--proxy-host",
+        default=DEFAULT_PROXY_HOST,
+        help=f"proxy host when --proxy is used (default: {DEFAULT_PROXY_HOST})",
+    )
+    parser.add_argument(
+        "--proxy-port",
+        type=int,
+        default=DEFAULT_PROXY_PORT,
+        help=f"proxy port when --proxy is used (default: {DEFAULT_PROXY_PORT})",
+    )
+    parser.add_argument(
+        "-d",
+        "--dbfilepath",
+        type=Path,
+        default=DEFAULT_DB_PATH,
+        help="path to the local interface database",
+    )
+    parser.add_argument(
+        "--ip-column-header",
+        metavar="HEADER",
+        help="CSV header name of the CIDR column (default: IPAddress/IP_address)",
+    )
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    print("use -h option for help")
+
+    proxy_options = get_proxy_options(
+        args.proxy,
+        args.proxy_host,
+        args.proxy_port,
+    )
+
+    try:
+        records, warnings = load_interface_database(
+            args.dbfilepath,
+            args.ip_column_header,
+        )
+    except (OSError, UnicodeDecodeError) as error:
+        records = []
+        warnings = [
+            f"could not read local interface database '{args.dbfilepath}': {error}"
+        ]
+    for warning in warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
+
+    if args.multiline:
+        process_multiline(args, proxy_options, records)
+    elif args.ip_address:
+        try:
+            process_ip(args.ip_address, args, proxy_options, records)
+        except ValueError as error:
+            print(f"Error: invalid IP address '{args.ip_address}': {error}",
+                  file=sys.stderr)
+            return 1
+    else:
+        print("IP Address not provided")
+    return 0
 
 
 if __name__ == "__main__":
